@@ -1,525 +1,379 @@
 # Guess Game - Docker Compose
- 
+
 Jogo de adivinhação desenvolvido em Flask e React, utilizando PostgreSQL para persistência dos dados.
- 
+
 Este repositório utiliza como base a aplicação disponibilizada pelo professor em:
- 
-https://github.com/fams/guess_game
- 
-A aplicação original foi mantida e a infraestrutura foi preparada utilizando Docker Compose para executar o frontend, múltiplas instâncias do backend e o banco de dados PostgreSQL.
- 
+<https://github.com/fams/guess_game>
+
+O código-fonte da aplicação original foi mantido sem alterações. O trabalho consistiu em preparar a infraestrutura com Docker Compose para executar o frontend, múltiplas instâncias do backend e o banco de dados PostgreSQL.
+
+## URL da aplicação
+
+Após executar `docker compose up -d`, acesse:
+
+**<http://localhost:8080>**
+
+Essa é a única URL necessária. O frontend é servido pelo NGINX nessa porta e as chamadas ao backend são encaminhadas internamente pelo proxy reverso (`http://localhost:8080/api/...`).
+
+## Sumário
+
+- [Arquitetura](#arquitetura)
+- [Tecnologias utilizadas](#tecnologias-utilizadas)
+- [Estrutura do repositório](#estrutura-do-repositório)
+- [Como instalar e executar](#como-instalar-e-executar)
+- [Como jogar](#como-jogar)
+- [Atualização dos componentes](#atualização-dos-componentes)
+- [Decisões de design](#decisões-de-design)
+- [Resiliência](#resiliência)
+- [Comandos úteis](#comandos-úteis)
+
 ## Arquitetura
- 
+
 A solução é composta pelos seguintes serviços:
- 
-- Frontend React servido pelo NGINX.
-- NGINX funcionando também como proxy reverso e balanceador de carga.
-- Duas instâncias do backend Python/Flask.
-- Banco de dados PostgreSQL.
-- Volume Docker persistente para armazenamento dos dados do PostgreSQL.
-- Rede Docker exclusiva para comunicação entre os serviços.
- 
+
+| Serviço | Imagem | Função | Porta exposta no host |
+|---|---|---|---|
+| `frontend` | `guess-game-frontend:${FRONTEND_VERSION}` | NGINX: serve o React, proxy reverso e balanceador de carga | `8080` → `80` |
+| `backend1` | `guess-game-backend:${BACKEND_VERSION}` | Aplicação Flask (instância 1) | nenhuma |
+| `backend2` | `guess-game-backend:${BACKEND_VERSION}` | Aplicação Flask (instância 2) | nenhuma |
+| `postgres` | `postgres:${POSTGRES_VERSION}` | Banco de dados do jogo | nenhuma |
+
+Além dos serviços:
+
+- **Volume** `postgres_data`: armazena os dados do PostgreSQL de forma persistente.
+- **Rede** `guess-network` (bridge): rede exclusiva para a comunicação entre os containers.
+
 Fluxo das requisições:
- 
+
 ```text
-Usuário
-|
-| http://localhost:8080
-v
-+------------------+
-| NGINX |
-| |
-| React |
-| Reverse Proxy |
-| Load Balancer |
-+--------+---------+
-|
-/api/*
-|
-Round-Robin
-/ \
-v v
-+-----------+ +-----------+
-| Backend 1 | | Backend 2 |
-| Flask | | Flask |
-| :5000 | | :5000 |
-+-----+-----+ +-----+-----+
-| |
-+-------+-------+
-|
-v
-+---------------+
-| PostgreSQL |
-| :5432 |
-+-------+-------+
-|
-v
-Volume persistente
-postgres_data
-Tecnologias utilizadas
-Python 3.12
-Flask
-React
-Node.js 18.17.0
-NGINX
-PostgreSQL 16
-Docker
-Docker Compose
+                 Usuário (navegador)
+                         |
+                         |  http://localhost:8080
+                         v
+              +----------------------+
+              |        NGINX         |
+              |  - arquivos do React |
+              |  - proxy reverso     |
+              |  - load balancer     |
+              +----------+-----------+
+                         |
+                         |  /api/*  (round-robin)
+              +----------+-----------+
+              |                      |
+              v                      v
+      +---------------+      +---------------+
+      |  backend1     |      |  backend2     |
+      |  Flask :5000  |      |  Flask :5000  |
+      +-------+-------+      +-------+-------+
+              |                      |
+              +----------+-----------+
+                         |
+                         v
+              +----------------------+
+              |  PostgreSQL :5432    |
+              +----------+-----------+
+                         |
+                         v
+              volume persistente: postgres_data
+```
+
+## Tecnologias utilizadas
+
+- Python 3.12 / Flask
+- Node.js 18.17.0 / React
+- NGINX 1.27
+- PostgreSQL 16
+- Docker e Docker Compose
 
 As versões de Python e Node.js seguem as versões indicadas para a aplicação original.
 
-Estrutura Docker
-Backend
+## Estrutura do repositório
 
-O backend utiliza uma imagem baseada em:
+```text
+guess_game/
+|-- .env                  # versões das imagens (facilita a atualização)
+|-- docker-compose.yml    # definição e orquestração dos serviços
+|-- Dockerfile            # imagem do backend Python/Flask
+|-- requirements.txt
+|-- run.py
+|-- guess/                # código original do backend
+|-- repository/           # código original do backend
+`-- frontend/
+    |-- Dockerfile        # build do React + imagem final NGINX
+    |-- default.conf      # configuração do NGINX (proxy reverso e balanceamento)
+    |-- package.json
+    `-- src/              # código original do frontend
+```
 
-Plain Text
-python:3.12-slim
+### `Dockerfile` (backend)
 
-As dependências são instaladas a partir do arquivo requirements.txt.
+- Imagem base `python:3.12-slim`.
+- Instala as dependências de `requirements.txt`.
+- Inicia a aplicação Flask na porta interna `5000`.
+- A mesma imagem é usada pelas duas instâncias (`backend1` e `backend2`).
 
-A aplicação é iniciada pelo Flask na porta interna 5000.
+### `frontend/Dockerfile` (frontend + NGINX)
 
-Existem duas instâncias do mesmo backend:
+Utiliza *multi-stage build*:
 
-Plain Text
-backend1
-backend2
+1. **Estágio de build** (`node:18.17.0`): instala as dependências com `npm ci` e gera o build do React.
+2. **Estágio final** (`nginx:1.27-alpine`): recebe apenas os arquivos estáticos gerados e a configuração `default.conf`.
 
-As duas utilizam a mesma imagem:
+Durante o build é definida a variável `REACT_APP_BACKEND_URL=/api`. Assim, o React chama o backend pelo mesmo endereço em que foi carregado (`http://localhost:8080/api`), sem precisar conhecer o endereço dos containers Flask.
 
-Plain Text
-guess-game-backend:1.0
+### `frontend/default.conf` (NGINX)
 
-Isso permite que o NGINX distribua as requisições entre múltiplas instâncias da aplicação.
+```nginx
+resolver 127.0.0.11 valid=10s ipv6=off;
 
-Os containers de backend não são expostos diretamente para a máquina host.
-
-Frontend e NGINX
-
-O frontend utiliza Node.js 18.17.0 para realizar o build da aplicação React.
-
-O Dockerfile utiliza multi-stage build:
-
-Node.js executa a instalação das dependências e o build do React.
-NGINX recebe os arquivos estáticos gerados pelo build.
-NGINX disponibiliza o frontend e atua como proxy reverso.
-
-A variável:
-
-Plain Text
-REACT_APP_BACKEND_URL=/api
-
-é configurada durante o build do frontend.
-
-Dessa forma, as chamadas realizadas pelo React para /api são recebidas pelo mesmo NGINX que disponibiliza o frontend.
-
-Proxy reverso e balanceamento de carga
-
-O NGINX possui um upstream com as duas instâncias Flask:
-
-Nginx Config
 upstream flask_backend {
-server backend1:5000;
-server backend2:5000;
+    zone flask_backend 64k;
+    server backend1:5000 resolve;
+    server backend2:5000 resolve;
 }
+```
 
-As chamadas recebidas em:
+- `location /` serve os arquivos do React (com `try_files` para as rotas do React Router).
+- `location /api/` encaminha as requisições para o `upstream flask_backend`, removendo o prefixo `/api`:
+  - `/api/create` → `/create`
+  - `/api/guess/<game_id>` → `/guess/<game_id>`
+  - `/api/health` → `/health`
 
-Plain Text
-/api/*
+### `docker-compose.yml`
 
-são encaminhadas para o backend.
+Define o PostgreSQL, as duas instâncias Flask, o frontend/NGINX, o volume persistente, a rede interna, o health check, as dependências entre serviços e a política de reinício.
 
-Por exemplo:
+### `.env`
 
-Plain Text
-/api/create
+Centraliza as versões das imagens:
 
-é encaminhado para:
+```env
+POSTGRES_VERSION=16
+BACKEND_VERSION=1.0
+FRONTEND_VERSION=1.0
+```
 
-Plain Text
-/create
+O Docker Compose lê esse arquivo automaticamente. Caso ele não exista, são usados os mesmos valores como padrão (`${BACKEND_VERSION:-1.0}`, etc.).
 
-e:
+## Como instalar e executar
 
-Plain Text
-/api/guess/<game_id>
+### Pré-requisitos
 
-é encaminhado para:
-
-Plain Text
-/guess/<game_id>
-
-O NGINX utiliza a estratégia padrão de balanceamento Round-Robin entre os servidores configurados no upstream.
-
-Se uma das instâncias do backend estiver indisponível, a outra permanece disponível para atender as requisições.
-
-PostgreSQL
-
-O PostgreSQL utiliza a imagem:
-
-Plain Text
-postgres:16
-
-O banco de dados fica disponível somente através da rede interna criada pelo Docker Compose.
-
-Os backends encontram o banco utilizando o nome do serviço:
-
-Plain Text
-postgres
-
-Portanto, a conexão ocorre internamente através de:
-
-Plain Text
-postgres:5432
-
-A porta 5432 não precisa ser publicada na máquina host.
-
-Persistência dos dados
-
-Os dados do PostgreSQL são armazenados no volume Docker:
-
-Plain Text
-postgres_data
-
-O volume é montado em:
-
-Plain Text
-/var/lib/postgresql/data
-
-Isso garante que os dados continuem disponíveis mesmo quando os containers forem removidos e recriados.
-
-Por exemplo:
-
-Shell
-docker compose down
-docker compose up -d
-
-não remove os dados existentes no banco.
-
-ATENÇÃO:
-
-O comando abaixo remove também os volumes:
-
-Shell
-docker compose down -v
-
-Portanto, ele não deve ser utilizado caso seja necessário preservar os dados do jogo.
-
-Health Check
-
-O PostgreSQL possui um health check utilizando:
-
-Plain Text
-pg_isready
-
-Os containers Flask dependem do estado saudável do PostgreSQL antes de serem iniciados.
-
-Isso evita que o backend tente estabelecer uma conexão enquanto o banco de dados ainda está sendo inicializado.
-
-Resiliência
-
-Os serviços utilizam a política:
-
-YAML
-restart: unless-stopped
-
-Essa política configura os containers para serem reiniciados pelo Docker quando necessário, exceto quando forem explicitamente interrompidos.
-
-Além disso, duas instâncias do backend são disponibilizadas atrás do NGINX para reduzir a dependência de uma única instância Flask.
-
-Rede
-
-Os containers utilizam uma rede Docker do tipo bridge:
-
-Plain Text
-guess-network
-
-A comunicação entre NGINX, backends e PostgreSQL ocorre nessa rede.
-
-Somente o NGINX é publicado para a máquina host.
-
-Isso evita a exposição desnecessária das portas dos containers de backend e banco de dados.
-
-Como executar
-Pré-requisitos
-
-É necessário possuir:
-
-Docker
-Docker Compose
+- Docker
+- Docker Compose (v2, comando `docker compose`)
+- Git
 
 No Windows, pode ser utilizado o Docker Desktop.
 
-Iniciar a aplicação
+### 1. Clonar o repositório
 
-Na raiz do projeto execute:
+```shell
+git clone https://github.com/igoryuri/guess_game_docker.git
+cd guess_game_docker
+```
 
-Shell
+### 2. Subir os serviços
+
+```shell
 docker compose up -d
+```
 
-O Docker Compose irá iniciar:
+Na primeira execução, o Docker Compose constrói as imagens do backend e do frontend e baixa a imagem do PostgreSQL. Em seguida, inicia:
 
-PostgreSQL
-Backend Flask 1
-Backend Flask 2
-Frontend React / NGINX
+1. PostgreSQL (e aguarda ficar *healthy*);
+2. Backend Flask 1 e Backend Flask 2;
+3. Frontend React / NGINX.
 
-Para verificar o estado dos containers:
+### 3. Verificar os containers
 
-Shell
+```shell
 docker compose ps
+```
 
-O PostgreSQL deverá aparecer como:
+Todos devem estar `Up` e o PostgreSQL deve aparecer como `healthy`.
 
-Plain Text
-healthy
-URL da aplicação
+### 4. Acessar a aplicação
 
-Depois que os containers estiverem ativos, acesse:
+Abra **<http://localhost:8080>** no navegador.
 
-http://localhost:8080
+Para testar a API pelo NGINX:
 
-Essa é a única URL necessária para utilizar a aplicação.
+```shell
+curl http://localhost:8080/api/health
+```
 
-O frontend é servido pelo NGINX nessa porta e as requisições para o backend são encaminhadas internamente através do proxy reverso.
+No PowerShell:
 
-Como jogar
-Criar um jogo
-
-Acesse:
-
-Plain Text
-http://localhost:8080
-
-Entre na opção de criação de jogo e informe uma palavra ou frase secreta.
-
-A aplicação retornará um game_id.
-
-Guarde esse identificador.
-
-Tentar adivinhar
-
-Acesse a opção de tentativa, informe:
-
-o game_id;
-a palavra ou frase que deseja tentar.
-
-O backend irá retornar o resultado da tentativa.
-
-Testando a API
-
-O endpoint de saúde pode ser consultado através do NGINX:
-
-Plain Text
-http://localhost:8080/api/health
+```powershell
+Invoke-RestMethod http://localhost:8080/api/health
+```
 
 Resposta esperada:
 
-JSON
-{
-"status": "ok"
-}
+```json
+{ "status": "ok" }
+```
 
-Também é possível testar no PowerShell:
+### 5. Parar a aplicação
 
-PowerShell
-Invoke-RestMethod http://localhost:8080/api/health
-Parar a aplicação
-
-Execute:
-
-Shell
+```shell
 docker compose down
+```
 
-Os containers e a rede serão removidos, mas o volume do PostgreSQL será preservado.
+Os containers e a rede são removidos, mas o volume do PostgreSQL é preservado. Para iniciar novamente, basta executar `docker compose up -d`.
 
-Para iniciar novamente:
+> **Atenção:** `docker compose down -v` remove também o volume `postgres_data`, apagando os dados do jogo.
 
-Shell
-docker compose up -d
-Atualização dos componentes
+## Como jogar
 
-A arquitetura foi organizada para permitir a atualização independente dos componentes.
+1. Acesse <http://localhost:8080>.
+2. **Criar um jogo:** entre na opção de criação, informe uma palavra ou frase secreta e guarde o `game_id` retornado.
+3. **Adivinhar:** entre na opção de tentativa, informe o `game_id` e a palavra que deseja tentar. O backend retorna o resultado da tentativa.
 
-Backend
+## Atualização dos componentes
 
-O backend utiliza:
+Cada componente pode ser atualizado de forma independente **apenas trocando a versão da imagem** no arquivo `.env`, sem alterar código nem o `docker-compose.yml`.
 
-Plain Text
-guess-game-backend:1.0
+### Backend
 
-Uma nova versão pode utilizar, por exemplo:
+1. Altere a versão no `.env`:
 
-Plain Text
-guess-game-backend:1.1
+   ```env
+   BACKEND_VERSION=1.1
+   ```
 
-Após alterar a versão correspondente, a imagem pode ser reconstruída e os containers recriados.
+2. Reconstrua e recrie os containers:
 
-Frontend
+   ```shell
+   docker compose up -d --build
+   ```
 
-O frontend utiliza:
+As duas instâncias (`backend1` e `backend2`) passam a usar `guess-game-backend:1.1`. A versão anterior (`1.0`) continua disponível localmente; para voltar, basta restaurar `BACKEND_VERSION=1.0` e rodar `docker compose up -d`.
 
-Plain Text
-guess-game-frontend:1.0
- 
+Também é possível atualizar uma instância por vez, mantendo a outra atendendo as requisições:
 
-Uma nova versão pode utilizar:
+```shell
+docker compose up -d --build --no-deps backend1
+docker compose up -d --no-deps backend2
+```
 
-Plain Text
-guess-game-frontend:1.1
- 
+### Frontend
 
-O container pode ser reconstruído sem necessidade de alterar o PostgreSQL.
+```env
+FRONTEND_VERSION=1.1
+```
 
-PostgreSQL
+```shell
+docker compose up -d --build frontend
+```
 
-A versão está definida pela imagem:
+O frontend é reconstruído sem afetar o backend nem o PostgreSQL.
 
-Plain Text
-postgres:16
+### PostgreSQL
 
-A versão da imagem pode ser alterada no docker-compose.yml.
+```env
+POSTGRES_VERSION=16.4
+```
 
-Atualizações de versão principal do PostgreSQL, entretanto, exigem os procedimentos apropriados de migração do banco de dados e não devem ser realizadas apenas substituindo a tag sem planejamento.
+```shell
+docker compose up -d postgres
+```
 
-Reconstrução das imagens
+Os dados permanecem no volume `postgres_data`. Quando o PostgreSQL é recriado, os backends são reiniciados automaticamente (`depends_on` com `restart: true`) para reabrir a conexão com o banco.
 
-Quando houver alteração nos Dockerfiles ou componentes da aplicação:
+> Atualizações *minor* (ex.: `16` → `16.4`) podem ser feitas trocando apenas a tag. Atualizações de versão principal (ex.: `16` → `17`) alteram o formato dos arquivos do banco e exigem migração dos dados (por exemplo, com `pg_dump`/`pg_restore`).
 
-Shell
-docker compose build
+### Atualização sem `.env`
 
-Depois:
+As versões também podem ser passadas diretamente na linha de comando:
 
-Shell
-docker compose up -d
+```shell
+BACKEND_VERSION=1.1 docker compose up -d --build
+```
 
-Também é possível executar:
+## Decisões de design
 
-Shell
-docker compose up -d --build
-Logs
+### Duas instâncias do backend
 
-Para visualizar os logs de todos os serviços:
+Foram utilizadas duas instâncias Flask (`backend1` e `backend2`) da mesma imagem para que o NGINX realize o balanceamento de carga e para que as requisições não dependam de um único container.
 
-Shell
-docker compose logs
-
-Para acompanhar os logs em tempo real:
-
-Shell
-docker compose logs -f
-
-Para um serviço específico:
-
-Shell
-docker compose logs backend1
-
-Exemplo para o PostgreSQL:
-
-Shell
-docker compose logs postgres
-Decisões de design
-Duas instâncias do backend
-
-Foram utilizadas duas instâncias Flask para permitir que o NGINX realize balanceamento de carga e para evitar que todas as requisições dependam de uma única instância.
-
-NGINX como frontend e proxy reverso
+### NGINX como frontend, proxy reverso e balanceador
 
 O mesmo container NGINX:
 
-serve os arquivos estáticos gerados pelo React;
-recebe as chamadas /api;
-atua como proxy reverso;
-distribui as requisições entre os backends.
+- serve os arquivos estáticos gerados pelo React;
+- recebe as chamadas em `/api`;
+- atua como proxy reverso;
+- distribui as requisições entre os backends.
 
-Essa solução permite disponibilizar toda a aplicação através de uma única porta.
+Isso permite disponibilizar toda a aplicação através de uma única porta e evita problemas de CORS, já que frontend e API ficam na mesma origem.
 
-Banco não exposto externamente
+### Estratégia de balanceamento de carga
 
-O PostgreSQL não publica a porta 5432 no host.
+- Estratégia **round-robin** (padrão do NGINX): as requisições são distribuídas alternadamente entre `backend1` e `backend2`.
+- `zone flask_backend 64k`: o estado do upstream fica em memória compartilhada, então o round-robin é único entre todos os *workers* do NGINX.
+- **Failover passivo:** se uma instância não responder, o NGINX a marca como indisponível temporariamente e envia as requisições para a outra.
+- `resolver 127.0.0.11` + `resolve`: o NGINX consulta periodicamente o DNS interno do Docker. Quando um backend é recriado (por exemplo, numa atualização de versão) e recebe outro IP, o NGINX passa a usar o novo endereço automaticamente, sem precisar reiniciar o proxy.
 
-Somente os containers pertencentes à rede Docker conseguem acessar diretamente o banco de dados.
+### Volume dedicado para o banco
 
-Backend não exposto externamente
+O PostgreSQL utiliza o volume nomeado `postgres_data`, montado em `/var/lib/postgresql/data`. Os dados ficam separados do ciclo de vida do container: sobrevivem a `docker compose down`, à recriação do container e à troca de versão da imagem.
 
-A porta 5000 dos backends também não é publicada para a máquina host.
+### Rede interna
 
-O acesso ocorre exclusivamente através do NGINX.
+Os containers utilizam a rede `guess-network` (bridge). Os serviços se encontram pelo nome (`postgres`, `backend1`, `backend2`) através do DNS interno do Docker.
 
-Volume dedicado
+Somente o NGINX publica porta no host (`8080`). O PostgreSQL (`5432`) e os backends (`5000`) ficam acessíveis apenas dentro da rede Docker, evitando exposição desnecessária.
 
-O banco utiliza um volume Docker separado dos containers, garantindo persistência dos dados quando os containers são recriados.
+### Health check do PostgreSQL
 
-Health Check do PostgreSQL
+O PostgreSQL possui um health check com `pg_isready`. Os backends só iniciam depois que o banco está saudável (`condition: service_healthy`), evitando falhas de conexão durante a inicialização do banco.
 
-O pg_isready garante que os backends aguardem o PostgreSQL ficar disponível antes de serem iniciados.
+### Versões parametrizadas
 
-Código original
+As tags das imagens estão definidas por variáveis (`${BACKEND_VERSION}`, `${FRONTEND_VERSION}`, `${POSTGRES_VERSION}`) com valores no `.env`. Assim, atualizar um componente é apenas trocar uma linha, sem editar o `docker-compose.yml` ou o código.
 
-O objetivo deste trabalho é a conteinerização e orquestração da aplicação.
+### Código original preservado
 
-Por esse motivo, o código-fonte da aplicação Flask e do frontend React original foi preservado. As alterações realizadas concentram-se na infraestrutura Docker, configuração do NGINX e documentação.
+O objetivo do trabalho é a conteinerização e orquestração. Por isso o código-fonte Flask e React não foi alterado; as mudanças concentram-se em `Dockerfile`, `frontend/Dockerfile`, `frontend/default.conf`, `docker-compose.yml`, `.env` e neste README.
 
-Arquivos principais da solução
-Plain Text
-guess_game/
-|
-|-- Dockerfile
-|-- docker-compose.yml
-|-- requirements.txt
-|-- run.py
-|
-|-- guess/
-|-- repository/
-|
-`-- frontend/
-|-- Dockerfile
-|-- default.conf
-|-- package.json
-`-- src/
-Dockerfile
+## Resiliência
 
-Responsável pela construção da imagem do backend Python/Flask.
+| Situação | Comportamento |
+|---|---|
+| Um container falha (processo encerra) | `restart: unless-stopped` faz o Docker reiniciá-lo automaticamente |
+| Um backend fica fora do ar | O NGINX envia as requisições para a outra instância |
+| Um backend é recriado com outro IP | O NGINX reencontra o backend pelo DNS interno (`resolve`) |
+| O PostgreSQL é reiniciado/recriado pelo Compose | Os backends são reiniciados automaticamente (`restart: true` no `depends_on`) e reabrem a conexão |
+| Containers removidos (`docker compose down`) | Os dados permanecem no volume `postgres_data` |
 
-frontend/Dockerfile
+A política `unless-stopped` reinicia os containers em caso de falha e quando o Docker é reiniciado, exceto se tiverem sido parados manualmente (`docker compose stop`).
 
-Responsável pelo build do React utilizando Node.js e pela criação da imagem final utilizando NGINX.
+> **Limitação conhecida da aplicação:** o backend abre uma única conexão com o banco ao iniciar. Se o PostgreSQL cair sozinho e for reiniciado pelo Docker (fora do Compose), os backends podem continuar com a conexão antiga. Nesse caso, basta executar `docker compose restart backend1 backend2`. Como o código da aplicação não faz parte do escopo do trabalho, ele não foi alterado.
 
-frontend/default.conf
+## Comandos úteis
 
-Configuração do NGINX responsável por:
+```shell
+# estado dos containers
+docker compose ps
 
-servir o frontend;
-atuar como proxy reverso;
-balancear as requisições entre os backends.
-docker-compose.yml
+# logs de todos os serviços / em tempo real / de um serviço
+docker compose logs
+docker compose logs -f
+docker compose logs backend1
 
-Responsável por definir:
+# reconstruir as imagens
+docker compose build
+docker compose up -d --build
 
-PostgreSQL;
-duas instâncias Flask;
-frontend/NGINX;
-volume persistente;
-rede interna;
-health check;
-dependências dos serviços;
-política de reinício.
-Aplicação original
+# reiniciar os backends
+docker compose restart backend1 backend2
+```
 
-A aplicação utilizada neste trabalho foi disponibilizada pelo professor:
+Para verificar o balanceamento, faça algumas requisições e compare os logs das duas instâncias:
 
-https://github.com/fams/guess_game
-
-O projeto original implementa um jogo de adivinhação utilizando Flask e React.
-
-
-## Aplicação original
-
-A aplicação utilizada neste trabalho foi disponibilizada pelo professor:
-
-https://github.com/fams/guess_game
-
-O projeto original implementa um jogo de adivinhação utilizando Flask e React.
+```shell
+for i in $(seq 1 10); do curl -s http://localhost:8080/api/health; done
+docker compose logs backend1 | grep health
+docker compose logs backend2 | grep health
+```
